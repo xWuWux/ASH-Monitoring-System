@@ -31,10 +31,11 @@ about what is implemented, what is deferred, and what still needs a decision.
   checks `> 99%` per endpoint. A 503, timeout, or non-JSON response fails
   the run even while latency is in calibration.
 - **Latency target gates (report-only during calibration):** average
-  `< 200 ms`, p95 `< 500 ms` per endpoint. The first 2–3 main runs run with
-  `K6_ENFORCE=false`; flip `K6_ENFORCE=true` in `ci.yml` once three
-  consecutive main runs show p95 below the gate with margin. Do not call
-  the latency gates enforced while `K6_ENFORCE=false`.
+  `< 200 ms` and p95 `< 500 ms` per endpoint. The first 2–3 runs use
+  `K6_ENFORCE=false`; flip `K6_ENFORCE=true` in `ci.yml` only after three
+  consecutive runs show **both** gates met on every endpoint with margin.
+  One failing metric keeps the gate report-only. Do not call the latency
+  gates enforced while `K6_ENFORCE=false`.
 - **Seed:** `tests/performance/k6/seed.sql` inserts 500,000 `command_logs`
   rows over 30 days (20 hosts, ~16.7k in the last 24 hours), 20,000
   `sessions`, and 50,000 `file_changes`. Spreading the rows makes the
@@ -52,25 +53,30 @@ about what is implemented, what is deferred, and what still needs a decision.
 
 ### Known risk
 
-The 24-hour aggregate endpoints are the likely bottleneck, not the events
-list: `/api/v1/hosts` (`COUNT(DISTINCT session_id)`), `/api/v1/stats/timeline`
-and `/api/v1/stats/top-commands` group 500k rows. The k6 events request has no
-`command` filter, so the `ILIKE` path is not exercised by this load test. With
-500k rows the `avg < 200 ms` latency target may fail on a 2-core GitHub runner
-even after the seed correlates `session_id` with the 20k seeded sessions. If it
-fails, do not silently relax the threshold: capture the measured p50/p95, add
-the missing time/aggregate index or rewrite the query, and re-baseline. The
-gate is intentionally strict because it is the requested SLO; the first 2–3
-main runs are the calibration window and run with `K6_ENFORCE=false`. A
-30-day seed plus `idx_cmd_logs_log_timestamp` is the minimum schema support
-for the 24-hour queries; materialized rollups are a separate product change.
+The 24-hour window contains about 16.7k rows, not the full 500k seed, so the
+aggregate queries are selective. `/api/v1/hosts` (`COUNT(DISTINCT session_id)`),
+`/api/v1/stats/timeline` and `/api/v1/stats/top-commands` remain the likely
+bottleneck, but `/api/v1/events` and `/api/v1/sessions` also fail the average
+gate. The dominant cost is the API opening a new PostgreSQL connection per
+request plus four synchronous gunicorn workers, before query planning matters.
+The k6 events request has no `command` filter, so the `ILIKE` path is not
+exercised by this load test. If the target fails, do not silently relax it:
+capture p50/p95, add the missing time/aggregate index or rewrite the query, and
+re-baseline. The gate is intentionally strict because it is the requested SLO;
+the first 2–3 runs are calibration and use `K6_ENFORCE=false`. A 30-day seed
+plus `idx_cmd_logs_log_timestamp` is the minimum schema support for the 24-hour
+queries; materialized rollups are a separate product change.
 
 ### Calibration baseline (run 42503052348)
 
-First report-only main/manual run: commit `4f64d67`, 20 VUs, 60 s, 500k
-rows spread over 30 days, `idx_cmd_logs_log_timestamp` present. All
-endpoints returned HTTP 200; `checks` = 1.0 and `endpoint_failed` = 0 for
-every endpoint. Latency, however, is above the target:
+First report-only run was a manual `workflow_dispatch` on the
+`test/load-resilience-mutation` branch, commit `4f64d67`, not a `main` push.
+It used 20 VUs, 60 s, 500k rows spread over 30 days, with
+`idx_cmd_logs_log_timestamp` present. All endpoints returned HTTP 200;
+`checks` = 1.0 and the old `endpoint_failed` label was 0 for every endpoint.
+After the #69 k6 label fix, correctness is reported as `endpoint_ok_*` with
+rate `> 0.99`; the table below keeps the historical label. Latency is above
+the target:
 
 | Endpoint | avg | p95 |
 |---|---:|---:|
@@ -83,9 +89,11 @@ every endpoint. Latency, however, is above the target:
 This confirms the gate is not achievable yet. The API opens a new
 PostgreSQL connection per request (`src/consumer/api_server.py:243-244`), so
 connection setup and four synchronous gunicorn workers dominate before the
-query plan matters. Do not flip `K6_ENFORCE=true` until the API has a
-connection pool and/or the 24-hour aggregates are pre-computed, then rerun
-and record three consecutive baselines. Track this in issue #69.
+query plan matters. A later `main` push run (`49026853417`) reproduced the
+same failure pattern: overall average 360 ms, p95 546 ms, zero failures.
+Do not flip `K6_ENFORCE=true` until the API has a connection pool and/or the
+24-hour aggregates are pre-computed, then rerun and record three consecutive
+baselines. Track this in issue #69.
 
 There is no reverse proxy in Compose, so 502/504 cannot be produced. The
 failure gate covers 5xx/503, timeouts, and non-JSON responses.
@@ -109,11 +117,10 @@ failure gate covers 5xx/503, timeouts, and non-JSON responses.
   no replica), Kafka outage/reconnect in this script, Chaos Mesh (requires
   Kubernetes), and Toxiproxy on the consumer→Kafka link. The script name and
   docs scope this to PostgreSQL; Kafka reconnect remains a separate gap.
-- **CI:** `.github/workflows/nightly.yml` at 03:00 UTC plus manual dispatch.
-  The k6 load test is **not** in this nightly workflow; it remains in
-  `ci.yml` on main push/manual. GitHub only registers a scheduled workflow
-  after it exists on the default branch, so the first nightly run is only
-  possible after `nightly.yml` lands on `main`.
+- **CI:** `.github/workflows/nightly.yml` is on `main` and registered for
+  03:00 UTC plus manual dispatch. A manual run has not yet been attached to
+  #69. The k6 load test is **not** in this nightly workflow; it remains in
+  `ci.yml` on main push/manual.
 
 ## 3. Mutation testing
 
@@ -131,22 +138,27 @@ failure gate covers 5xx/503, timeouts, and non-JSON responses.
   agreed, but tool failures and the 120-minute timeout fail the job (they
   mean the experiment did not run). `mutmut run` exits 0 even with surviving
   mutants, so a green job without a parsed score is not a quality signal.
-- **Verified blocker:** mutmut 3.8.1 exits 1 before generating a single
-  mutant on this repo:
-  `Stopping early, because tests recorded trampoline hits but none match any
-  mutant key.` `tests/conftest.py` injects the absolute `src/consumer` path
-  into `sys.path`, so tests import `ash_alerting` and siblings as flat
-  top-level modules; the main module is `ash-consumer.py`, a dashed filename
-  loaded through an importlib shim. mutmut derives mutant keys from
-  package-style dotted paths (`consumer.api_server`), so the recorded and
-  expected keys can never match. This is structural, not a Python 3.12
-  syntax issue; pinning a different mutmut version does not fix it.
-- **Current gate:** the mutation job is `workflow_dispatch` only until the
-  package-import refactor lands. Do not re-add `continue-on-error`; that
-  restores the silent lie. The durable fix is its own PR: rename
-  `ash-consumer.py` to `ash_consumer.py` behind a thin launcher, switch
-  internal imports to package-qualified form, and stop the conftest
-  `sys.path` injection.
+- **Layout fix (test-only):** `src/consumer/__init__.py` makes the sibling
+  modules importable as `consumer.*`; `tests/conftest.py` imports them that
+  way, installs flat aliases for existing tests, and resets the in-memory
+  Flask-Limiter between test runs (mutmut may execute the suite twice in one
+  process). The dashed `ash-consumer.py` is excluded from mutation because it
+  cannot be imported as a package member; renaming it behind a launcher is a
+  separate production refactor.
+- **Real baseline (local, Python 3.12, main `c79e1c4`):** mutmut generated
+  1,796 mutants and completed: 930 killed, 864 survived, 2 timeout. Score
+  `930 / 1796 = 51.78%` using killed / (killed + survived + timeout).
+  This is calibration evidence, not a CI baseline. The 2 timeouts are
+  per-mutant test timeouts and remain in the denominator.
+- **Score parser:** `scripts/mutation_score.py` reads
+  `mutmut results --all true`, counts every raw outcome, writes JSON plus a
+  GitHub step summary, and supports opt-in `--fail-under`. The nightly job
+  runs it report-only until a threshold is agreed; do not re-add
+  `continue-on-error` around the mutation run.
+- **Current gate:** the mutation job is `workflow_dispatch` only until a
+  threshold is agreed and a stable CI baseline exists. The package-import
+  refactor for the dashed main module remains a follow-up; it is not required
+  for the sibling-module score above.
 
 ## 4. DAST — deferred
 
@@ -171,7 +183,9 @@ and Lighthouse CI for performance/accessibility budgets.
    than weakening it.
 2. Add Kafka outage/reconnect to the nightly resilience script if the
    consumer's reconnect behavior is in scope.
-3. Add a mutation-score threshold only after the package-import refactor
-   makes `mutmut run` evaluate mutants; until then there are no baselines.
+3. Agree a mutation-score threshold and denominator; wire `--fail-under`
+   only after a stable CI baseline. Keep per-mutant timeouts visible.
+4. Refactor `ash-consumer.py` behind a launcher/package import so the main
+   consumer module can be mutated too.
 4. Add a UI accessibility job only when a frontend exists.
 5. Add an ingress/proxy if 502/504 coverage is required.

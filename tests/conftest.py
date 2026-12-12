@@ -15,12 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONSUMER_DIR = REPO_ROOT / "src" / "consumer"
 CONSUMER_PATH = CONSUMER_DIR / "ash-consumer.py"
 API_PATH = CONSUMER_DIR / "api_server.py"
-
-# The dashed consumer file and api_server.py both import the sibling
-# ash_observability module.  pytest is invoked from the repository root, so
-# the consumer directory is not on sys.path by default.
-if str(CONSUMER_DIR) not in sys.path:
-    sys.path.insert(0, str(CONSUMER_DIR))
+SRC_DIR = REPO_ROOT / "src"
 
 # api_server.py refuses to import without these; tests use throwaway values.
 os.environ.setdefault("ASH_JWT_SECRET", "test-only-jwt-secret-not-for-production")
@@ -29,6 +24,33 @@ os.environ.setdefault(
 )
 os.environ.setdefault("ASH_ADMIN_USER", "test-admin")
 os.environ.setdefault("ASH_ADMIN_PASS", "test-password")
+
+# Import the consumer siblings through the `consumer` package so mutmut sees
+# the same module paths as its source tree. The flat aliases keep existing
+# tests (and the consumer's absolute sibling imports) working. Install each
+# alias before importing a sibling that depends on it.
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+import consumer.ash_observability as _ash_observability  # noqa: E402
+
+sys.modules.setdefault("ash_observability", _ash_observability)
+
+import consumer.ash_tracing as _ash_tracing  # noqa: E402
+
+sys.modules.setdefault("ash_tracing", _ash_tracing)
+
+import consumer.ash_log_export as _ash_log_export  # noqa: E402
+
+sys.modules.setdefault("ash_log_export", _ash_log_export)
+
+import consumer.ash_alerting as _ash_alerting  # noqa: E402
+
+sys.modules.setdefault("ash_alerting", _ash_alerting)
+
+import consumer.api_server as _api_server  # noqa: E402
+
+sys.modules.setdefault("ash_api_server", _api_server)
 
 
 def _load_module(name: str, path: Path):
@@ -51,7 +73,7 @@ def consumer_module():
 
 @pytest.fixture(scope="session")
 def api_module():
-    return _load_module("ash_api_server", API_PATH)
+    return importlib.import_module("consumer.api_server")
 
 
 def _build_consumer(module, tmp_path: Path, **overrides):
@@ -141,4 +163,7 @@ def event_factory():
 @pytest.fixture
 def api_client(api_module):
     api_module.app.config["TESTING"] = True
+    # mutmut can execute the test suite more than once in one process; reset
+    # the in-memory limiter so a later clean run cannot inherit 429 state.
+    api_module.limiter.reset()
     return api_module.app.test_client()

@@ -21,3 +21,9 @@ venv/
 # scripts/monitoring-init.sh. Never commit them.
 deployments/monitoring/runtime/
 deployments/monitoring/data/
+
+# mutmut artifacts (generated locally and uploaded by nightly.yml)
+mutants/
+.mutmut-cache
+mutation-results.txt
+mutation-score.json
