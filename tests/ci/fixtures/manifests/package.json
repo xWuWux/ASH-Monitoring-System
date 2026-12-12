@@ -1,0 +1,12 @@
+{
+  "name": "fixture",
+  "dependencies": {
+    "left-pad": "^1.0.0",
+    "@scope/pkg": "^2.0.0",
+    "file-dep": "file:../file-dep",
+    "git-dep": "git+https://example.invalid/repo.git"
+  },
+  "devDependencies": {
+    "jest": "^29.0.0"
+  }
+}

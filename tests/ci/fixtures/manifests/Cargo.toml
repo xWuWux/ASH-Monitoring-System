@@ -1,0 +1,12 @@
+[package]
+name = "fixture"
+version = "0.1.0"
+
+[dependencies]
+serde = "1"
+renamed = { package = "actual-crate", version = "1" }
+local = { path = "../local" }
+gitdep = { git = "https://example.invalid/repo.git" }
+
+[dev-dependencies]
+tempfile = "3"
