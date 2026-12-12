@@ -1801,19 +1801,24 @@ class ASHConsumer:
         except Exception:
             pass
 
-    def _message_offset_info(self, message) -> Optional[Tuple[str, int, int]]:
-        """Return (topic, partition, next_offset) for a Kafka message.
+    def _message_offset_info(self, message) -> Tuple[str, int, int]:
+        """Return (topic, partition, next_offset) for a native Kafka record.
 
-        Fake consumers in unit tests may not expose the Kafka message API;
-        returning None keeps the legacy commit path for those callers.
+        kafka-python's ConsumerRecord exposes ``topic``, ``partition`` and
+        ``offset`` as attributes, not methods. An incompatible record must
+        raise instead of silently returning None: a missing offset would make
+        the consumer commit past an unpersisted event.
         """
-        try:
-            offset = message.offset()
-            if offset is None:
-                return None
-            return (message.topic(), message.partition(), int(offset) + 1)
-        except Exception:
-            return None
+        topic = getattr(message, "topic", None)
+        partition = getattr(message, "partition", None)
+        offset = getattr(message, "offset", None)
+        if not isinstance(topic, str) or not topic:
+            raise ValueError("Kafka record topic must be a nonempty string")
+        if type(partition) is not int or partition < 0:
+            raise ValueError("Kafka record partition must be a nonnegative integer")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Kafka record offset must be a nonnegative integer")
+        return topic, partition, offset + 1
 
     def run(self):
         """Main consumer loop."""

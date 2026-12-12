@@ -2,6 +2,7 @@
 
 import json
 import time
+from types import SimpleNamespace
 
 import psycopg2
 import pytest
@@ -504,20 +505,13 @@ def test_database_outage_marks_the_gauge_unavailable(
 
 
 class _Message:
+    """Minimal native ConsumerRecord shape: topic/partition/offset attributes."""
+
     def __init__(self, value, offset=0, topic="ash-logs", partition=0):
         self.value = value
-        self._offset = offset
-        self._topic = topic
-        self._partition = partition
-
-    def topic(self):
-        return self._topic
-
-    def partition(self):
-        return self._partition
-
-    def offset(self):
-        return self._offset
+        self.topic = topic
+        self.partition = partition
+        self.offset = offset
 
 
 class _FakeKafkaConsumer:
@@ -695,6 +689,30 @@ def test_run_records_offset_after_dead_lettering_malformed_tail(consumer_factory
     assert fake.committed_offsets[0] == {
         TopicPartition("ash-logs", 0): OffsetAndMetadata(5, "")
     }
+
+
+def test_message_offset_info_uses_native_attributes(consumer_factory):
+    consumer = consumer_factory()
+    message = SimpleNamespace(topic="ash-logs", partition=2, offset=7)
+
+    assert consumer._message_offset_info(message) == ("ash-logs", 2, 8)
+
+
+def test_message_offset_info_rejects_non_native_shape(consumer_factory):
+    consumer = consumer_factory()
+
+    with pytest.raises(ValueError, match="topic"):
+        consumer._message_offset_info(SimpleNamespace(topic="", partition=0, offset=1))
+
+    with pytest.raises(ValueError, match="partition"):
+        consumer._message_offset_info(
+            SimpleNamespace(topic="ash-logs", partition=-1, offset=1)
+        )
+
+    with pytest.raises(ValueError, match="offset"):
+        consumer._message_offset_info(
+            SimpleNamespace(topic="ash-logs", partition=0, offset=None)
+        )
 
 
 def test_commit_keeps_offset_recorded_during_the_commit(consumer_factory):
