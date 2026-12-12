@@ -126,15 +126,27 @@ failure gate covers 5xx/503, timeouts, and non-JSON responses.
 - **Why only unit tests:** integration/contract/degradation/Kafka tests need
   PostgreSQL or Kafka; running them once per mutant is impractical. The unit
   suite mocks those services.
-- **Runtime:** nightly job, `timeout 7200 mutmut run` (120-minute cap),
-  artifacts uploaded. The mutation **score** is report-only until a
-  threshold is agreed, but tool failures and the 120-minute timeout fail the
-  job (they mean the experiment did not run). `mutmut run` exits 0 even with
-  surviving mutants, so a green job without a parsed score is not a quality
-  signal.
-- **Known risk:** mutmut 3.x may not support every Python 3.12 feature used
-  by the consumer; if the first run fails during collection, pin the last
-  working mutmut version and document it.
+- **Runtime:** `timeout 7200 mutmut run` (120-minute cap), artifacts
+  uploaded. The mutation **score** is report-only until a threshold is
+  agreed, but tool failures and the 120-minute timeout fail the job (they
+  mean the experiment did not run). `mutmut run` exits 0 even with surviving
+  mutants, so a green job without a parsed score is not a quality signal.
+- **Verified blocker:** mutmut 3.8.1 exits 1 before generating a single
+  mutant on this repo:
+  `Stopping early, because tests recorded trampoline hits but none match any
+  mutant key.` `tests/conftest.py` injects the absolute `src/consumer` path
+  into `sys.path`, so tests import `ash_alerting` and siblings as flat
+  top-level modules; the main module is `ash-consumer.py`, a dashed filename
+  loaded through an importlib shim. mutmut derives mutant keys from
+  package-style dotted paths (`consumer.api_server`), so the recorded and
+  expected keys can never match. This is structural, not a Python 3.12
+  syntax issue; pinning a different mutmut version does not fix it.
+- **Current gate:** the mutation job is `workflow_dispatch` only until the
+  package-import refactor lands. Do not re-add `continue-on-error`; that
+  restores the silent lie. The durable fix is its own PR: rename
+  `ash-consumer.py` to `ash_consumer.py` behind a thin launcher, switch
+  internal imports to package-qualified form, and stop the conftest
+  `sys.path` injection.
 
 ## 4. DAST — deferred
 
@@ -159,6 +171,7 @@ and Lighthouse CI for performance/accessibility budgets.
    than weakening it.
 2. Add Kafka outage/reconnect to the nightly resilience script if the
    consumer's reconnect behavior is in scope.
-3. Add a mutation-score threshold after 2–3 nightly baselines.
+3. Add a mutation-score threshold only after the package-import refactor
+   makes `mutmut run` evaluate mutants; until then there are no baselines.
 4. Add a UI accessibility job only when a frontend exists.
 5. Add an ingress/proxy if 502/504 coverage is required.

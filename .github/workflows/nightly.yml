@@ -71,6 +71,11 @@ jobs:
 
   # ── Mutation testing (pure unit tests only) ─────────────────────────────
   mutation:
+    # mutmut 3.x cannot match this repo's flat module layout: tests inject
+    # src/consumer into sys.path, while mutmut derives package-style keys from
+    # file paths. The job exits 1 before generating a mutant. Keep it manual
+    # until the package-import refactor lands; do not page a known-broken job.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # 120-minute mutation cap plus install/artifact overhead.
     timeout-minutes: 150

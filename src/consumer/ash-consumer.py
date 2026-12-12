@@ -203,6 +203,10 @@ class DatabaseWriteError(RuntimeError):
     """The batch is not durable in PostgreSQL; Kafka offsets must not move."""
 
 
+class DeadLetterWriteError(RuntimeError):
+    """The fallback storage is not durable; the event must not be acknowledged."""
+
+
 def _connect_db(database_url: str):
     # connect_timeout bounds the initial TCP/auth handshake; statement_timeout
     # (a libpq connection option, applied server-side for every query on this
@@ -1162,7 +1166,14 @@ class ASHConsumer:
                         error_type=reason,
                     ),
                 )
-                self._write_dead_letter(log_data, reason)
+                if not self._write_dead_letter(log_data, reason):
+                    # A validation failure whose fallback storage failed must
+                    # not be acknowledged. Raising exits the run loop with the
+                    # offset uncommitted, so the event is re-delivered instead
+                    # of silently lost.
+                    raise DeadLetterWriteError(
+                        "failed to persist invalid event to the dead-letter queue"
+                    )
                 return
 
             event_id = log_data.get("event_id", "")
@@ -1215,6 +1226,10 @@ class ASHConsumer:
                 ),
             )
             EVENTS_FAILED.labels(reason="processing_error").inc()
+            # A DLQ write failure means the event has no durable copy. Do not
+            # swallow it: run() must exit with the offset uncommitted.
+            if isinstance(e, DeadLetterWriteError):
+                raise
 
     def _flush_batch(self):
         """Flush the current batch to storage.
@@ -1386,7 +1401,17 @@ class ASHConsumer:
         }
         if offsets:
             self.consumer.commit(offsets=offsets)
-        self._commit_pending.clear()
+
+        # Remove only the offsets that were actually committed. A concurrent
+        # timer flush may have recorded a newer offset for the same partition
+        # between the snapshot and this point; clearing unconditionally would
+        # lose its wakeup signal while the newer offset sits uncommitted.
+        with self._commit_lock:
+            for key, committed_offset in pending.items():
+                if self._pending_commits.get(key) == committed_offset:
+                    del self._pending_commits[key]
+            if not self._pending_commits:
+                self._commit_pending.clear()
 
     def _write_file_batch(self, events: List[Dict]):
         """Write batch of events to JSONL files grouped by hostname."""
@@ -1812,7 +1837,17 @@ class ASHConsumer:
                         self.logger.warning(
                             f"Dead-lettering malformed Kafka payload: {error}"
                         )
-                        self._write_dead_letter_raw(raw_text, error)
+                        if not self._write_dead_letter_raw(raw_text, error):
+                            # Same fail-closed rule as a validation failure:
+                            # do not let a later flush commit past an event
+                            # whose only durable copy is the DLQ.
+                            raise DeadLetterWriteError(
+                                "failed to persist malformed payload to the dead-letter queue"
+                            )
+                        # The DLQ write is durable; advance this partition's
+                        # boundary so a poison tail is not re-read and
+                        # re-appended on every restart.
+                        self._record_persisted_offsets([offset_info])
                     else:
                         self.process_message(
                             event,

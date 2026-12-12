@@ -174,6 +174,24 @@ echo "Starting PostgreSQL..."
 "${COMPOSE[@]}" start postgres >/dev/null
 wait_for_http "${BASE_URL}/health/ready" 200 90
 
+# The API can recover while the consumer is still down; this script is a
+# data-pipeline test, so assert the consumer's own readiness too. Port 9090
+# is intentionally not published to the host, so exec the healthcheck's own
+# urllib one-liner inside the container.
+echo "Checking consumer recovery..."
+consumer_ok=0
+consumer_start="$SECONDS"
+while ((SECONDS - consumer_start < 90)); do
+    if "${COMPOSE[@]}" exec -T ash-consumer python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:9090/health/ready')" >/dev/null 2>&1; then
+        consumer_ok=1
+        break
+    fi
+    sleep 1
+done
+[[ "$consumer_ok" -eq 1 ]] ||
+    fail "consumer did not recover within 90s after PostgreSQL restart"
+echo "consumer recovered"
+
 recovery_status=$(api_status "$token" "/api/v1/events?limit=5")
 [[ "$recovery_status" == "200" ]] ||
     fail "/api/v1/events returned $recovery_status after recovery, expected 200"

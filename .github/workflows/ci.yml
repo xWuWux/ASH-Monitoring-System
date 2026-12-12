@@ -729,6 +729,33 @@ jobs:
       - name: Smoke test the API
         run: curl -fsS http://localhost:8080/health
 
+      - name: Wait for API readiness and schema creation
+        # The docker-ps health loop above can break on the first iteration
+        # before healthchecks have registered. /health only proves the API is
+        # alive; the consumer creates the tables. Seed only after both are
+        # proven, otherwise TRUNCATE can race the consumer's DDL.
+        run: |
+          api_status=""
+          schema_count=""
+          for i in $(seq 1 60); do
+            api_status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5               http://127.0.0.1:8080/health/ready || true)
+            schema_count=$(docker compose -f deployments/docker/docker-compose.yml               exec -T -e PGPASSWORD="$ASH_DB_PASSWORD" postgres               psql -U ash -d ash_logs -tAc               "SELECT count(*) FROM information_schema.tables
+               WHERE table_schema='public'
+                 AND table_name IN ('alerts','command_logs','file_changes','sessions')"               2>/dev/null | tr -d '[:space:]' || true)
+            schema_count="${schema_count:-0}"
+            if [ "$api_status" = "200" ] && [ "$schema_count" = "4" ]; then
+              echo "API ready and all four seed tables exist."
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "Timed out: api=$api_status schema_tables=$schema_count"
+              docker compose -f deployments/docker/docker-compose.yml ps
+              docker compose -f deployments/docker/docker-compose.yml logs --tail=200
+              exit 1
+            fi
+            sleep 5
+          done
+
       - name: Seed benchmark data
         env:
           ASH_SEED_CONFIRM: disposable
