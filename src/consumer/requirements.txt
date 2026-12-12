@@ -9,6 +9,10 @@ gunicorn>=21.2.0
 # Tracing is disabled by default; these are installed because enabling it
 # must not require a separate deployment step. The SDK and exporter must
 # stay on the same minor series.
-opentelemetry-api>=1.24,<2
-opentelemetry-sdk>=1.24,<2
-opentelemetry-exporter-otlp-proto-http>=1.24,<2
+# Upper bound <1.46: opentelemetry-sdk 1.46 no longer exports
+# LoggingHandler from opentelemetry.sdk._logs, and ash_log_export.py
+# subclasses it (ImportError at import time). Migrating that subclass to the
+# new logs API is a separate change; lift this bound in the same PR.
+opentelemetry-api>=1.24,<1.46
+opentelemetry-sdk>=1.24,<1.46
+opentelemetry-exporter-otlp-proto-http>=1.24,<1.46

@@ -319,3 +319,10 @@ SCRIPT
     run jq -e '.pid and .session_id and .events_logged' "$ASH_STATE_FILE"
     [[ $status -eq 0 ]]
 }
+
+@test "a direct log_command call does not leave a DEBUG trap behind" {
+    BASH_COMMAND="echo direct"
+    log_command
+
+    [[ -z "$(trap -p DEBUG)" ]]
+}
