@@ -645,6 +645,40 @@ jobs:
             dist/ash-monitor-*.tar.gz
             dist/SHA256SUMS
 
+  # ── Package existence (report-only; #70) ────────────────────────────────
+  # Deterministic package check for LLM-generated manifests. No LLM call and
+  # no installer execution. Initially report-only: not in ci-success.needs
+  # until three green runs, per #70.
+  package-existence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CI-only test dependencies
+        run: pip install -r tests/ci/requirements.txt
+
+      - name: Offline checker tests (mocked registries)
+        run: pytest tests/ci -q
+
+      - name: Verify package existence against official registries
+        run: python scripts/check-package-existence.py --root . --json package-existence.json
+
+      - name: Upload package-existence report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-existence
+          path: package-existence.json
+          if-no-files-found: error
+
   # ── Capstone: everything required for merge passed ──────────────────────
   ci-success:
     runs-on: ubuntu-latest
