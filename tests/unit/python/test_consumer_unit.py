@@ -2,9 +2,11 @@
 
 import json
 import time
+from types import SimpleNamespace
 
 import psycopg2
 import pytest
+from kafka.structs import OffsetAndMetadata, TopicPartition
 
 
 def test_constructor_creates_log_dir_before_configuring_logging(
@@ -503,8 +505,13 @@ def test_database_outage_marks_the_gauge_unavailable(
 
 
 class _Message:
-    def __init__(self, value):
+    """Minimal native ConsumerRecord shape: topic/partition/offset attributes."""
+
+    def __init__(self, value, offset=0, topic="ash-logs", partition=0):
         self.value = value
+        self.topic = topic
+        self.partition = partition
+        self.offset = offset
 
 
 class _FakeKafkaConsumer:
@@ -512,6 +519,7 @@ class _FakeKafkaConsumer:
         self._messages = iter(messages)
         self._failure = failure
         self.commits = 0
+        self.committed_offsets = []
         self.closed = False
 
     def __iter__(self):
@@ -525,8 +533,12 @@ class _FakeKafkaConsumer:
     def metrics(self):
         return {"records-lag-max": 7.0}
 
-    def commit(self):
+    def assignment(self):
+        return {TopicPartition("ash-logs", 0)}
+
+    def commit(self, offsets=None):
         self.commits += 1
+        self.committed_offsets.append(offsets)
 
     def close(self):
         self.closed = True
@@ -537,7 +549,12 @@ def test_run_dead_letters_poison_payloads_and_keeps_consuming(
 ):
     consumer = consumer_factory(batch_size=1)
     raw_text = json.dumps(event_factory())
-    fake = _FakeKafkaConsumer([_Message(b"{not json"), _Message(raw_text.encode())])
+    fake = _FakeKafkaConsumer(
+        [
+            _Message(b"{not json", offset=0),
+            _Message(raw_text.encode(), offset=1),
+        ]
+    )
     consumer.consumer = fake
 
     consumer.run()
@@ -546,7 +563,13 @@ def test_run_dead_letters_poison_payloads_and_keeps_consuming(
     assert [record["reason"] for record in records] == ["invalid_json"]
     written = consumer.log_dir / "ash-history-smoke-host.jsonl"
     assert len(written.read_text().splitlines()) == 1
-    assert fake.commits == 1
+    assert fake.commits == 2
+    assert fake.committed_offsets[0] == {
+        TopicPartition("ash-logs", 0): OffsetAndMetadata(1, "")
+    }
+    assert fake.committed_offsets[1] == {
+        TopicPartition("ash-logs", 0): OffsetAndMetadata(2, "")
+    }
     assert fake.closed is True
     assert consumer_module.KAFKA_LAG._value.get() == 7.0
 
@@ -590,3 +613,152 @@ def test_flush_timer_flushes_under_the_processing_lock(
     consumer._start_flush_timer()
 
     assert flushed == [True]
+
+
+def test_run_commits_only_offsets_persisted_by_each_flush(
+    consumer_factory, event_factory
+):
+    """A flush must not acknowledge a later message still in the buffer."""
+    consumer = consumer_factory(batch_size=1)
+    event_a = event_factory(command="event-A")
+    event_b = event_factory(command="event-B")
+    fake = _FakeKafkaConsumer(
+        [
+            _Message(json.dumps(event_a).encode(), offset=0),
+            _Message(json.dumps(event_b).encode(), offset=1),
+        ]
+    )
+    consumer.consumer = fake
+
+    consumer.run()
+
+    assert fake.commits == 2
+    assert fake.committed_offsets[0] == {
+        TopicPartition("ash-logs", 0): OffsetAndMetadata(1, "")
+    }
+    assert fake.committed_offsets[1] == {
+        TopicPartition("ash-logs", 0): OffsetAndMetadata(2, "")
+    }
+
+
+def test_failed_flush_does_not_record_offsets(consumer_factory, event_factory):
+    consumer = consumer_factory()
+    consumer.batch_buffer = [event_factory()]
+    consumer.batch_raw_texts = [None]
+    consumer.batch_offsets = [("ash-logs", 0, 9)]
+
+    def fail_file_write(_events):
+        raise RuntimeError("disk full")
+
+    consumer._write_file_batch = fail_file_write
+
+    consumer._flush_batch()
+
+    assert consumer._pending_commits == {}
+    assert not consumer._commit_pending.is_set()
+    assert consumer.batch_offsets == [("ash-logs", 0, 9)]
+
+
+def test_commit_drops_offsets_for_revoked_partitions(consumer_factory, event_factory):
+    consumer = consumer_factory()
+    consumer._pending_commits = {("ash-logs", 0): 3}
+    consumer._commit_pending.set()
+
+    class _RevokedConsumer:
+        def assignment(self):
+            return set()
+
+        def commit(self, offsets=None):
+            raise AssertionError("must not commit a revoked partition")
+
+    consumer.consumer = _RevokedConsumer()
+    consumer._commit_offsets()
+
+    assert consumer._pending_commits == {}
+    assert not consumer._commit_pending.is_set()
+
+
+def test_run_records_offset_after_dead_lettering_malformed_tail(consumer_factory):
+    consumer = consumer_factory()
+    fake = _FakeKafkaConsumer([_Message(b"{not json", offset=4)])
+    consumer.consumer = fake
+
+    consumer.run()
+
+    assert fake.commits == 1
+    assert fake.committed_offsets[0] == {
+        TopicPartition("ash-logs", 0): OffsetAndMetadata(5, "")
+    }
+
+
+def test_message_offset_info_uses_native_attributes(consumer_factory):
+    consumer = consumer_factory()
+    message = SimpleNamespace(topic="ash-logs", partition=2, offset=7)
+
+    assert consumer._message_offset_info(message) == ("ash-logs", 2, 8)
+
+
+def test_message_offset_info_rejects_non_native_shape(consumer_factory):
+    consumer = consumer_factory()
+
+    with pytest.raises(ValueError, match="topic"):
+        consumer._message_offset_info(SimpleNamespace(topic="", partition=0, offset=1))
+
+    with pytest.raises(ValueError, match="partition"):
+        consumer._message_offset_info(
+            SimpleNamespace(topic="ash-logs", partition=-1, offset=1)
+        )
+
+    with pytest.raises(ValueError, match="offset"):
+        consumer._message_offset_info(
+            SimpleNamespace(topic="ash-logs", partition=0, offset=None)
+        )
+
+
+def test_commit_keeps_offset_recorded_during_the_commit(consumer_factory):
+    """A timer flush landing mid-commit must not lose its wakeup signal."""
+    consumer = consumer_factory()
+    consumer._pending_commits = {("ash-logs", 0): 1}
+    consumer._commit_pending.set()
+
+    class _RacingConsumer:
+        def assignment(self):
+            return {TopicPartition("ash-logs", 0)}
+
+        def commit(self, offsets=None):
+            # Simulate a concurrent timer flush recording a newer durable
+            # offset between the snapshot and the clear.
+            with consumer._commit_lock:
+                consumer._pending_commits[("ash-logs", 0)] = 2
+                consumer._commit_pending.set()
+
+    consumer.consumer = _RacingConsumer()
+    consumer._commit_offsets()
+
+    assert consumer._pending_commits == {("ash-logs", 0): 2}
+    assert consumer._commit_pending.is_set()
+
+
+def test_invalid_event_raises_when_dlq_write_fails(consumer_factory, event_factory):
+    consumer = consumer_factory()
+    consumer.dlq_path = consumer.log_dir  # a directory, so open() fails
+    invalid = event_factory()
+    del invalid["source"]
+
+    with pytest.raises(RuntimeError, match="failed to persist invalid event"):
+        consumer.process_message(invalid)
+
+    assert consumer.batch_buffer == []
+
+
+def test_run_raises_when_malformed_dlq_write_fails(consumer_factory):
+    consumer = consumer_factory()
+    consumer.dlq_path = consumer.log_dir  # a directory, so open() fails
+    fake = _FakeKafkaConsumer([_Message(b"{not json")])
+    consumer.consumer = fake
+
+    with pytest.raises(RuntimeError, match="failed to persist malformed payload"):
+        consumer.run()
+
+    assert fake.commits == 0
+    assert fake.closed is True
