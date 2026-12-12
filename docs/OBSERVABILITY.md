@@ -470,6 +470,17 @@ The JSON config keys `log_name`, `log_max_bytes`, `log_backup_count`,
 | `ASH_LOG_OTLP_ENABLED` | `1/true/yes/on` or `0/false/no/off`; unset = disabled | `false` | Exports application logs over OTLP/HTTP; independent of tracing |
 | `ASH_OTLP_LOGS_ENDPOINT` | Absolute `http`/`https` URL with a host, no userinfo | empty | OTLP/HTTP logs URL; required when log export is enabled |
 | `PROMETHEUS_MULTIPROC_DIR` | Writable directory path | unset in single-process mode; `/tmp/ash-prometheus` in the image | Aggregates metrics across gunicorn workers |
+| `ASH_DB_POOL_MAX` | Integer 1-64 | `4` | Most PostgreSQL connections one API process (gunicorn worker) keeps open; another value fails startup |
+
+**API connection math (#40).** Each gunicorn worker has its own pool, created
+lazily in the worker (never in the master, never shared across a fork). The
+hard ceiling per API instance is `workers × ASH_DB_POOL_MAX` (image default
+`4 × 4 = 16`). A sync worker serves one request at a time, so in practice it
+holds one connection; the ceiling matters for threaded workers. Add the
+consumer's connection and any other clients, multiply by replicas, and keep
+the total below PostgreSQL `max_connections` (default 100) with headroom.
+Reused connections are checked with `SELECT 1` before use, so a PostgreSQL
+restart does not surface as one failed request per worker.
 
 ### Agent and deployment
 

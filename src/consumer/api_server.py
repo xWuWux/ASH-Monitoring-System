@@ -8,8 +8,10 @@ import atexit
 import hmac
 import logging
 import os
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import Optional
@@ -240,8 +242,169 @@ if os.environ.get("ASH_READONLY_USER") and os.environ.get("ASH_READONLY_PASS"):
     )
 
 
+def _pool_max_from_env() -> int:
+    raw = os.environ.get("ASH_DB_POOL_MAX", "4")
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if not 1 <= value <= 64:
+        raise RuntimeError(f"ASH_DB_POOL_MAX must be an integer 1-64, got {raw!r}")
+    return value
+
+
+# Validated at import so a typo fails startup instead of the first request.
+DB_POOL_MAX = _pool_max_from_env()
+
+
 def get_db():
+    """Open one new PostgreSQL connection.
+
+    Only the pool calls this; request handlers use ``db_connection()``.
+    Tests replace it to inject fake connections.
+    """
     return psycopg2.connect(DATABASE_URL, connect_timeout=10)
+
+
+class DatabasePoolExhausted(psycopg2.OperationalError):
+    """Every pooled connection in this process is checked out.
+
+    A subclass of OperationalError so the existing handler answers with a
+    retryable JSON 503 instead of queueing or opening an unbounded connection.
+    """
+
+
+class _ConnectionPool:
+    """Bounded per-process PostgreSQL connection pool (#40).
+
+    Domain and lifecycle:
+
+    - One pool per OS process. The owning PID is recorded and a pool seen in a
+      different PID (a fork after first use, e.g. if gunicorn ``preload_app``
+      were enabled) is abandoned, never used: two processes on one socket
+      corrupt the protocol. Abandoned connections are kept referenced and not
+      closed, because closing them in the child would terminate the parent's
+      session.
+    - At most ``max_size`` connections are open (idle + checked out) per
+      process; one more checkout raises ``DatabasePoolExhausted``.
+    - A reused connection is pinged with ``SELECT 1`` at checkout. A
+      connection that died while idle (PostgreSQL restart, idle-timeout) is
+      closed and replaced, so the first request after an outage still
+      succeeds once the database is back.
+    - On return the connection is rolled back, so no request leaves an open
+      transaction or snapshot behind. Connections that failed with
+      ``OperationalError``/``InterfaceError``, are closed, or cannot roll back
+      are discarded.
+    """
+
+    def __init__(self, max_size: int):
+        self.max_size = max_size
+        self._lock = threading.Lock()
+        self._pid = os.getpid()
+        self._idle: list = []
+        self._in_use = 0
+        self._abandoned: list = []
+
+    def _ensure_owner(self) -> None:
+        # Caller holds self._lock.
+        pid = os.getpid()
+        if pid != self._pid:
+            self._abandoned.extend(self._idle)
+            self._idle = []
+            self._in_use = 0
+            self._pid = pid
+
+    @staticmethod
+    def _alive(conn) -> bool:
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT 1")
+            return True
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            return False
+
+    @staticmethod
+    def _close_quietly(conn) -> None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 - discarding an already broken conn
+            pass
+
+    def acquire(self):
+        with self._lock:
+            self._ensure_owner()
+            if self._idle:
+                conn = self._idle.pop()
+            elif self._in_use >= self.max_size:
+                raise DatabasePoolExhausted(
+                    f"all {self.max_size} pooled connections are in use"
+                )
+            else:
+                conn = None
+            # Idle connections are only created when none are idle, so
+            # idle + in_use never exceeds max_size.
+            self._in_use += 1
+        if conn is not None:
+            if not conn.closed and self._alive(conn):
+                return conn
+            # Died while idle: replace it with a fresh connection below.
+            self._close_quietly(conn)
+        try:
+            return get_db()
+        except BaseException:
+            with self._lock:
+                self._in_use -= 1
+            raise
+
+    def release(self, conn, broken: bool = False) -> None:
+        if not broken and not conn.closed:
+            try:
+                conn.rollback()
+            except psycopg2.Error:
+                broken = True
+        keep = not broken and not conn.closed
+        with self._lock:
+            if os.getpid() != self._pid:
+                return  # belongs to an abandoned parent pool; do not touch
+            self._in_use -= 1
+            if keep and len(self._idle) < self.max_size:
+                self._idle.append(conn)
+                return
+        self._close_quietly(conn)
+
+    def close_all(self) -> None:
+        with self._lock:
+            if os.getpid() != self._pid:
+                return
+            idle, self._idle = self._idle, []
+        for conn in idle:
+            self._close_quietly(conn)
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"idle": len(self._idle), "in_use": self._in_use}
+
+
+_DB_POOL = _ConnectionPool(DB_POOL_MAX)
+atexit.register(_DB_POOL.close_all)
+
+
+@contextmanager
+def db_connection():
+    """Check out a pooled connection for the duration of a ``with`` block.
+
+    The connection is always returned (or discarded if it broke); callers
+    must not keep it after the block.
+    """
+    conn = _DB_POOL.acquire()
+    broken = False
+    try:
+        yield conn
+    except (psycopg2.OperationalError, psycopg2.InterfaceError):
+        broken = True
+        raise
+    finally:
+        _DB_POOL.release(conn, broken=broken)
 
 
 # ─── Request Correlation and Access Logging ─────────────────────────────────
@@ -562,8 +725,7 @@ def search_events():
     query += " ORDER BY log_timestamp DESC LIMIT %s OFFSET %s"
     params.extend([limit, offset])
 
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(query, params)
             results = cursor.fetchall()
@@ -577,8 +739,6 @@ def search_events():
             ).split(" ORDER BY ", 1)[0]
             cursor.execute(count_query, params[:-2])
             total = cursor.fetchone()["count"]
-    finally:
-        conn.close()
 
     return jsonify(
         {
@@ -595,15 +755,12 @@ def search_events():
 def get_event(event_id):
     """Get a single event by ID with full details."""
     event_id = _uuid_arg(event_id, "event_id")
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
                 "SELECT * FROM command_logs WHERE event_id = %s", (event_id,)
             )
             result = cursor.fetchone()
-    finally:
-        conn.close()
 
     if not result:
         return jsonify({"error": "Event not found"}), 404
@@ -632,13 +789,10 @@ def list_sessions():
     query += " ORDER BY start_time DESC LIMIT %s"
     params.append(limit)
 
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(query, params)
             results = cursor.fetchall()
-    finally:
-        conn.close()
 
     return jsonify({"sessions": [dict(r) for r in results]})
 
@@ -648,8 +802,7 @@ def list_sessions():
 def get_session(session_id):
     """Get session details with all events (session replay)."""
     session_id = _uuid_arg(session_id, "session_id")
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
                 "SELECT * FROM sessions WHERE session_id = %s", (session_id,)
@@ -663,8 +816,6 @@ def get_session(session_id):
                 (session_id,),
             )
             events = cursor.fetchall()
-    finally:
-        conn.close()
 
     return jsonify(
         {
@@ -680,8 +831,7 @@ def get_session(session_id):
 @require_role("admin", "analyst", "readonly")
 def list_hosts():
     """List all monitored hosts with stats."""
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute("""
                 SELECT hostname,
@@ -695,8 +845,6 @@ def list_hosts():
                 ORDER BY total_events DESC
             """)
             results = cursor.fetchall()
-    finally:
-        conn.close()
 
     return jsonify({"hosts": [dict(r) for r in results]})
 
@@ -709,8 +857,7 @@ def top_commands():
     limit = _int_arg("limit", 20, maximum=100)
     hours = _int_arg("hours", 24, maximum=720, minimum=1)
 
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
                 """
@@ -728,8 +875,6 @@ def top_commands():
                 (hours, limit),
             )
             results = cursor.fetchall()
-    finally:
-        conn.close()
 
     return jsonify({"top_commands": [dict(r) for r in results], "period_hours": hours})
 
@@ -740,8 +885,7 @@ def event_timeline():
     """Event frequency over time (bucketed)."""
     hours = _int_arg("hours", 24, maximum=720, minimum=1)
 
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
                 """
@@ -756,8 +900,6 @@ def event_timeline():
                 (hours,),
             )
             results = cursor.fetchall()
-    finally:
-        conn.close()
 
     return jsonify({"timeline": [dict(r) for r in results]})
 
@@ -768,8 +910,7 @@ def risky_events():
     """Highest risk score events."""
     limit = _int_arg("limit", 50, maximum=200)
 
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
                 """
@@ -783,8 +924,6 @@ def risky_events():
                 (limit,),
             )
             results = cursor.fetchall()
-    finally:
-        conn.close()
 
     return jsonify({"risky_events": [dict(r) for r in results]})
 
@@ -797,8 +936,7 @@ def list_alerts():
     severity = request.args.get("severity")
     limit = _int_arg("limit", 50, maximum=200)
 
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             query = "SELECT * FROM alerts WHERE 1=1"
             params = []
@@ -809,8 +947,6 @@ def list_alerts():
             params.append(limit)
             cursor.execute(query, params)
             results = cursor.fetchall()
-    finally:
-        conn.close()
 
     return jsonify({"alerts": [dict(r) for r in results]})
 
@@ -825,8 +961,7 @@ def verify_integrity():
     if not hostname:
         return jsonify({"error": "hostname required"}), 400
 
-    conn = get_db()
-    try:
+    with db_connection() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
                 """
@@ -841,8 +976,6 @@ def verify_integrity():
                 (hostname,),
             )
             rows = cursor.fetchall()
-    finally:
-        conn.close()
 
     errors = 0
     prev_hash = "0" * 64
@@ -867,7 +1000,10 @@ _last_database_health: Optional[bool] = None
 
 
 def _database_available() -> bool:
-    """Return whether a PostgreSQL connection can be opened.
+    """Return whether PostgreSQL answers ``SELECT 1`` on a pooled connection.
+
+    Using the pool keeps the readiness probe from opening a connection every
+    10 seconds, and the query (not just a checkout) proves the session works.
 
     The exception text is intentionally not returned to the caller or put in
     the access log.  It can contain the database host, user, and (for some
@@ -877,8 +1013,9 @@ def _database_available() -> bool:
     """
     global _last_database_health
     try:
-        conn = get_db()
-        conn.close()
+        with db_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT 1")
     except Exception as error:
         API_DATABASE_AVAILABLE.set(0)
         if _last_database_health is not False:

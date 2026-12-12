@@ -172,6 +172,7 @@ definitions, precedence rules, and security notes are in
 | `ASH_METRICS_ENABLED` | `1/true/yes/on` or unset/false | `false` | API `/metrics` served instead of 404 |
 | `ASH_METRICS_TOKEN` | non-empty secret; empty fails closed | empty | Bearer token for API `/metrics` |
 | `PROMETHEUS_MULTIPROC_DIR` | writable directory path | unset / image default | Aggregate API metrics across gunicorn workers |
+| `ASH_DB_POOL_MAX` | integer 1-64; other values fail startup | `4` | Max PostgreSQL connections per API worker process (#40) |
 | `ASH_WATCHDOG_INTERVAL` | integer seconds ≥ 1 | `10` | Agent systemd watchdog heartbeat interval |
 | `ASH_KAFKA_BROKER` (E2E) | `host:port` | `127.0.0.1:9092` | Broker used by the E2E test |
 | `ASH_KAFKA_TOPIC` (E2E) | Kafka topic string | `ash-e2e-<epoch>-<pid>` | Unique topic per run |

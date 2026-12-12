@@ -139,6 +139,11 @@ def event_factory():
 
 
 @pytest.fixture
-def api_client(api_module):
+def api_client(api_module, monkeypatch):
     api_module.app.config["TESTING"] = True
+    # api_module is session-scoped; give every test its own connection pool
+    # so a fake connection pooled by one test is never reused by the next.
+    monkeypatch.setattr(
+        api_module, "_DB_POOL", api_module._ConnectionPool(api_module.DB_POOL_MAX)
+    )
     return api_module.app.test_client()

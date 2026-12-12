@@ -125,6 +125,7 @@ services:
       ASH_ADMIN_PASS: ${ASH_ADMIN_PASS:?Set ASH_ADMIN_PASS (see .env.example) — the old default was the publicly-known literal "admin"}
       ASH_API_PORT: "8080"
       ASH_LOG_LEVEL: ${ASH_LOG_LEVEL:-INFO}
+      ASH_DB_POOL_MAX: ${ASH_DB_POOL_MAX:-4}
       # /metrics stays off until the monitoring stack sets both values. It
       # is fail-closed: enabled without a token returns 401.
       ASH_METRICS_ENABLED: ${ASH_METRICS_ENABLED:-false}

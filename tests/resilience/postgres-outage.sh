@@ -149,10 +149,11 @@ echo "latency run: average ${injected_avg}s across 5 requests (baseline ${baseli
 awk -v injected="$injected_avg" -v baseline="$baseline_avg" \
     'BEGIN { exit !(injected >= baseline + 0.10) }' ||
     fail "injected latency did not increase response time (baseline ${baseline_avg}s, injected ${injected_avg}s)"
-# The API opens a new PostgreSQL connection per request and runs two
-# queries; one 200 ms +/- 50 ms toxic on that path measures ~1.4 s in
-# practice. A 1 s ceiling is not reachable for this endpoint; 3 s bounds a
-# hang without pretending the injected latency is a single round trip.
+# A request pays several round trips on the toxic path: the pooled
+# connection's liveness ping, two queries and the rollback on return (or a
+# full connect + auth when the pool has to open a new connection). With one
+# 200 ms +/- 50 ms toxic that is well over 1 s; 3 s bounds a hang without
+# pretending the injected latency is a single round trip.
 awk -v injected="$injected_avg" 'BEGIN { exit !(injected < 3.00) }' ||
     fail "latency run hung (average ${injected_avg}s, expected < 3.00s)"
 

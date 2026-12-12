@@ -204,7 +204,7 @@ Every rule in `deployments/monitoring/prometheus/rules.yml` maps `1:1` to a head
   - Do **NOT** restart PostgreSQL blindly while investigating disk full (`ENOSPC`) or lock contention.
 - **Diagnosis Tree:**
   1. Check PostgreSQL container/service status and disk space on PGDATA (`/var/lib/postgresql/data` or Docker volume `postgres_data`).
-  2. Check active DB connections vs `max_connections` (per-request connections from `api_server.py` #40 can exhaust slots).
+  2. Check active DB connections vs `max_connections` (the API holds at most `workers × ASH_DB_POOL_MAX` per instance; see `docs/OBSERVABILITY.md`).
   3. Verify consumer can resolve and reach Postgres host/port (`postgres:5432` in Compose or `localhost:5432` in systemd) and that schema/credentials match without echoing secrets.
   4. If DB connection succeeds for API (`ash_api_database_available == 1`) but consumer fails, inspect `ash-consumer` logs for permission errors, schema mismatch (#48), or rejected batch rows.
 - **Recovery & Rollback:**
@@ -306,7 +306,7 @@ Every rule in `deployments/monitoring/prometheus/rules.yml` maps `1:1` to a head
   - Never log or print `ASH_DATABASE_URL` while debugging connection parameters.
 - **Diagnosis Tree:**
   1. Check PostgreSQL service/container health and whether `AshConsumerDatabaseUnavailable` is also firing.
-  2. Check active PostgreSQL connections (`max_connections` exhaustion caused by API per-request connections `#40`, or stale idle-in-transaction backends).
+  2. Check active PostgreSQL connections (`max_connections` exhaustion if `workers × ASH_DB_POOL_MAX` × replicas plus the consumer is too high, or stale idle-in-transaction backends; the API rolls back every pooled connection on return).
   3. On native systemd (`deployments/systemd/ash-api.service`), confirm `/etc/ash/api.env` overrides the placeholder `ASH_DATABASE_URL`; never print its value. The placeholder is only for local development.
 - **Recovery & Rollback:**
   - Recover PostgreSQL or clear connection-pool pressure (see [API 5xx, Connection Exhaustion & Pool Saturation](#api-5xx-connection-exhaustion--pool-saturation)).
@@ -360,7 +360,7 @@ Every rule in `deployments/monitoring/prometheus/rules.yml` maps `1:1` to a head
     histogram_quantile(0.95, sum by (le) (rate(ash_consumer_db_write_seconds_bucket[5m])))
     ```
 - **Immediate Containment:**
-  - Do **NOT** bump gunicorn worker count blindly before checking PostgreSQL `max_connections` — each sync worker opens a new DB connection **per request** (#40).
+  - Do **NOT** bump gunicorn worker count blindly before checking PostgreSQL `max_connections` — each worker keeps up to `ASH_DB_POOL_MAX` pooled connections, so the ceiling grows with `workers × ASH_DB_POOL_MAX`.
 - **Diagnosis Tree:**
   1. Check `route` breakdown: `/api/v1/events`, `/api/v1/integrity/verify` (loads full per-host `SELECT ... ORDER BY id`), or `/api/v1/stats/timeline` on large multi-million-row tables without time filters.
   2. Check PostgreSQL locks/bloat/missing indexes or concurrent `VACUUM ANALYZE` / retention deletes blocking queries.
@@ -812,7 +812,7 @@ Detailed responder runbooks for all data-loss and infrastructure failure scenari
     # or restart container:
     docker compose -f deployments/docker/docker-compose.yml restart ash-api
     ```
-  - Coordinate with `owner` on connection-pooling fix (#40) or PostgreSQL `max_connections` / `statement_timeout` tuning (#56).
+  - Coordinate with `owner` on `ASH_DB_POOL_MAX` / worker-count tuning (#40) or PostgreSQL `max_connections` / `statement_timeout` tuning (#56).
 - **Verification & Closure Criteria:**
   - `ash_api_inflight_requests` <= 4, `5xx` rate returns to `0`, p95 latency < `1.0s`, and `ash_consumer_database_available == 1`.
 - **Escalation & Owner:** `primary` -> `owner`.
