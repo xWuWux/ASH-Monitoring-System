@@ -307,7 +307,7 @@ Every rule in `deployments/monitoring/prometheus/rules.yml` maps `1:1` to a head
 - **Diagnosis Tree:**
   1. Check PostgreSQL service/container health and whether `AshConsumerDatabaseUnavailable` is also firing.
   2. Check active PostgreSQL connections (`max_connections` exhaustion caused by API per-request connections `#40`, or stale idle-in-transaction backends).
-  3. On native systemd (`deployments/systemd/ash-api.service`), confirm `/etc/ash/api.env` overrides the placeholder `ASH_DATABASE_URL=postgresql://ash:password@localhost/ash_logs` (remember placeholder is only for local dev).
+  3. On native systemd (`deployments/systemd/ash-api.service`), confirm `/etc/ash/api.env` overrides the placeholder `ASH_DATABASE_URL`; never print its value. The placeholder is only for local development.
 - **Recovery & Rollback:**
   - Recover PostgreSQL or clear connection-pool pressure (see [API 5xx, Connection Exhaustion & Pool Saturation](#api-5xx-connection-exhaustion--pool-saturation)).
   - Probe `GET /health/ready` once DB recovers so `_database_available()` refreshes `ash_api_database_available` back to `1`.
