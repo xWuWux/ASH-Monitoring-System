@@ -89,7 +89,7 @@ The roadmap calls for (NFR-02):
 | Document | Priority | Status |
 |----------|----------|--------|
 | `docs/THREAT_MODEL.md` | High | Not written |
-| `docs/OPERATIONS_RUNBOOK.md` | Medium | Not written |
+| `docs/OPERATIONS_RUNBOOK.md` | Medium | **Written** (alert runbooks, failure procedures, P0–P3 policy, postmortem template; chaos tests/drills remain open under #57) |
 | `docs/UPGRADE_GUIDE.md` | Medium | Not written |
 | `docs/SECURITY_HARDENING.md` | Medium | Not written |
 | `docs/PERFORMANCE_TUNING.md` | Medium | Not written |
