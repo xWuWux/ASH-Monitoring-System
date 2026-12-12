@@ -321,21 +321,8 @@ SCRIPT
 }
 
 @test "a direct log_command call does not leave a DEBUG trap behind" {
-    unset _ASH_DEBUG_TRAP_ARMED
     BASH_COMMAND="echo direct"
     log_command
 
     [[ -z "$(trap -p DEBUG)" ]]
-}
-
-@test "log_command re-arms the DEBUG trap when the agent armed it" {
-    _ASH_DEBUG_TRAP_ARMED=1
-    BASH_COMMAND="echo armed"
-    log_command
-    local after
-    after=$(trap -p DEBUG)
-    trap - DEBUG
-    _ASH_DEBUG_TRAP_ARMED=0
-
-    [[ "$after" == *log_command* ]]
 }

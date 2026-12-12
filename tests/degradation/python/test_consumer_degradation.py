@@ -4,6 +4,7 @@ import json
 import logging
 
 import psycopg2
+import pytest
 from kafka.errors import KafkaTimeoutError
 
 
@@ -142,17 +143,13 @@ def test_invalid_event_does_not_stop_following_events(consumer_factory, event_fa
     assert records[0]["event"]["event_id"] == invalid["event_id"]
 
 
-def test_dead_letter_path_failure_does_not_crash_processing(
-    consumer_factory, event_factory, monkeypatch
-):
+def test_dead_letter_path_failure_is_fail_closed(consumer_factory, event_factory):
     consumer = consumer_factory()
     consumer.dlq_path = consumer.log_dir  # a directory, so open() fails
     invalid = event_factory()
     del invalid["timestamp"]
 
-    consumer.process_message(invalid)
+    with pytest.raises(RuntimeError, match="failed to persist invalid event"):
+        consumer.process_message(invalid)
 
     assert consumer.batch_buffer == []
-    valid = event_factory()
-    consumer.process_message(valid)
-    assert consumer.batch_buffer == [valid]
