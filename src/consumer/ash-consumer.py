@@ -437,6 +437,12 @@ class ASHConsumer:
         # message. None means the batch was populated by a test or a caller
         # that did not come through the Kafka loop.
         self.batch_offsets: List[Optional[Tuple[str, int, int]]] = []
+        # Offsets of dead-lettered records that arrived while batch_buffer
+        # held earlier events. Kafka offsets are cumulative: committing a
+        # dead-lettered record's offset would also acknowledge those earlier
+        # events, which are still only in memory. They ride with the batch
+        # and are recorded only after it is durable.
+        self.batch_deferred_offsets: List[Tuple[str, int, int]] = []
         self.batch_size: int = self.config.get("batch_size", 100)
         self.batch_timeout: float = self.config.get("batch_timeout", 5.0)
         self.last_flush: float = time.time()
@@ -1174,6 +1180,7 @@ class ASHConsumer:
                     raise DeadLetterWriteError(
                         "failed to persist invalid event to the dead-letter queue"
                     )
+                self._record_dead_lettered_offset(offset_info)
                 return
 
             event_id = log_data.get("event_id", "")
@@ -1250,6 +1257,7 @@ class ASHConsumer:
             batch = self.batch_buffer[:]
             raw_texts = self.batch_raw_texts[:]
             offsets = list(getattr(self, "batch_offsets", []))[:]
+            deferred = list(getattr(self, "batch_deferred_offsets", []))
             # Tests and older callers can populate batch_buffer directly.
             # Keep all parallel lists aligned rather than dropping data.
             if len(raw_texts) < len(batch):
@@ -1263,6 +1271,7 @@ class ASHConsumer:
             self.batch_buffer = []
             self.batch_raw_texts = []
             self.batch_offsets = []
+            self.batch_deferred_offsets = []
             BATCH_SIZE_GAUGE.set(0)
 
         start_time = time.time()
@@ -1309,7 +1318,7 @@ class ASHConsumer:
                 # a size-triggered flush (main thread) and a timeout-triggered
                 # flush (background flush-timer thread) -- threading.Event is
                 # itself thread-safe, so this needs no lock.
-                self._record_persisted_offsets(offsets)
+                self._record_persisted_offsets(offsets + deferred)
                 self._commit_pending.set()
 
             except Exception as e:
@@ -1332,6 +1341,7 @@ class ASHConsumer:
                     self.batch_buffer = batch + self.batch_buffer
                     self.batch_raw_texts = raw_texts + self.batch_raw_texts
                     self.batch_offsets = offsets + self.batch_offsets
+                    self.batch_deferred_offsets = deferred + self.batch_deferred_offsets
                     BATCH_SIZE_GAUGE.set(len(self.batch_buffer))
                 EVENTS_FAILED.labels(reason="flush_error").inc()
                 self._refresh_readiness()
@@ -1360,6 +1370,24 @@ class ASHConsumer:
                 updated = True
         if updated:
             self._commit_pending.set()
+
+    def _record_dead_lettered_offset(
+        self, offset_info: Optional[Tuple[str, int, int]]
+    ) -> None:
+        """Advance the commit boundary past a durably dead-lettered record.
+
+        Called with _processing_lock held (run loop), so no other message can
+        be appended between the check and the record. If earlier events are
+        still buffered, the offset is deferred to their flush: committing it
+        now would acknowledge them before they are durable.
+        """
+        if offset_info is None:
+            return
+        with self.batch_lock:
+            if self.batch_buffer:
+                self.batch_deferred_offsets.append(offset_info)
+                return
+        self._record_persisted_offsets([offset_info])
 
     def _commit_offsets(self) -> None:
         """Commit only offsets whose events were durably stored.
@@ -1851,8 +1879,9 @@ class ASHConsumer:
                             )
                         # The DLQ write is durable; advance this partition's
                         # boundary so a poison tail is not re-read and
-                        # re-appended on every restart.
-                        self._record_persisted_offsets([offset_info])
+                        # re-appended on every restart -- but never past
+                        # earlier events still waiting in batch_buffer.
+                        self._record_dead_lettered_offset(offset_info)
                     else:
                         self.process_message(
                             event,

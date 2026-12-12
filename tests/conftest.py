@@ -83,6 +83,7 @@ def _build_consumer(module, tmp_path: Path, **overrides):
     consumer.batch_buffer = []
     consumer.batch_raw_texts = []
     consumer.batch_offsets = []
+    consumer.batch_deferred_offsets = []
     consumer.batch_size = consumer.config["batch_size"]
     consumer.batch_timeout = consumer.config["batch_timeout"]
     consumer.last_flush = time.time()
