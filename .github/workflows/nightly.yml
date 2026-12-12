@@ -71,10 +71,10 @@ jobs:
 
   # ── Mutation testing (pure unit tests only) ─────────────────────────────
   mutation:
-    # mutmut 3.x cannot match this repo's flat module layout: tests inject
-    # src/consumer into sys.path, while mutmut derives package-style keys from
-    # file paths. The job exits 1 before generating a mutant. Keep it manual
-    # until the package-import refactor lands; do not page a known-broken job.
+    # The test-only consumer package shim makes mutmut's package-style keys
+    # match. The dashed ash-consumer.py is excluded until the launcher
+    # refactor; keep this job manual until a score threshold is agreed and a
+    # stable CI baseline exists. Do not page on the known report-only score.
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # 120-minute mutation cap plus install/artifact overhead.
@@ -117,8 +117,18 @@ jobs:
       - name: Collect mutation results
         if: always()
         run: |
-          mutmut results > mutation-results.txt 2>&1 || true
+          # --all true is required: the default view omits killed mutants and
+          # would make the score look like 0%.
+          mutmut results --all true > mutation-results.txt 2>&1 || true
           cat mutation-results.txt
+
+      - name: Compute mutation score (report-only)
+        if: always()
+        run: |
+          python scripts/mutation_score.py \
+            mutation-results.txt \
+            --json mutation-score.json \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload mutation artifacts
         if: always()
@@ -127,6 +137,7 @@ jobs:
           name: mutation-results
           path: |
             mutation-results.txt
+            mutation-score.json
             .mutmut-cache
             mutants/
           if-no-files-found: warn

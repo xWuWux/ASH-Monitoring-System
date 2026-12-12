@@ -71,19 +71,20 @@ docker compose \
     up -d --build
 bash tests/resilience/postgres-outage.sh
 
-# Mutation testing (manual only until the package-import refactor; setup.cfg
-# limits it to src/consumer and tests/unit/python. mutmut 3.8.1 currently
-# exits 1 before mutating because the tests' sys.path shim and mutmut's
-# package-style keys cannot match.)
+# Mutation testing (manual dispatch; setup.cfg limits it to src/consumer and
+# tests/unit/python). The test-only consumer package shim makes mutmut's
+# package-style keys match; the dashed ash-consumer.py is excluded until the
+# launcher refactor. Score is report-only until a threshold is agreed.
 pip install -r src/consumer/requirements.txt pytest 'mutmut==3.8.1'
 mutmut run
-mutmut results
+mutmut results --all true > mutation-results.txt
+python scripts/mutation_score.py mutation-results.txt --json mutation-score.json
 ```
 
 `tests/performance/k6/README.md` documents the load thresholds and the
 500k-row seed. `.github/workflows/nightly.yml` runs resilience at 03:00 UTC;
-mutation is manual dispatch only until the package-import refactor lands. The
-k6 job remains in `ci.yml` on main/manual.
+mutation is manual dispatch only until a threshold is agreed and a stable CI
+baseline exists. The k6 job remains in `ci.yml` on main/manual.
 
 ## Security scanning
 
