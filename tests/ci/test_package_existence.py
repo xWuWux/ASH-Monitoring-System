@@ -90,7 +90,7 @@ def test_fake_registry_all_exists(checker):
     assert len(registry.calls) == len(refs)
 
 
-def test_missing_package_fails_closed(checker, monkeypatch, tmp_path):
+def test_missing_package_fails_closed(checker, monkeypatch, tmp_path, capsys):
     refs = checker.discover(FIXTURE_ROOT)
     registry = checker.FakeRegistry(
         {
@@ -100,6 +100,8 @@ def test_missing_package_fails_closed(checker, monkeypatch, tmp_path):
         }
     )
     monkeypatch.setattr(checker, "HttpRegistry", lambda **kwargs: registry)
+    summary = tmp_path / "step-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     report = tmp_path / "report.json"
 
     rc = checker.main(["--root", str(FIXTURE_ROOT), "--json", str(report)])
@@ -110,6 +112,34 @@ def test_missing_package_fails_closed(checker, monkeypatch, tmp_path):
     missing = [row for row in payload["results"] if row["status"] == "missing"]
     assert missing[0]["ecosystem"] == "pypi"
     assert missing[0]["name"] == "requests"
+
+    # The log line and the job summary both carry file:line, not just the file.
+    location = f"{missing[0]['source']}:{missing[0]['line']}"
+    assert missing[0]["line"]
+    assert f"missing: pypi:requests ({location})" in capsys.readouterr().out
+    table = summary.read_text()
+    assert "| Status | Ecosystem | Package | Source |" in table
+    assert f"| missing | pypi | `requests` | `{location}` |" in table
+
+
+def test_step_summary_reports_all_clear(checker, monkeypatch, tmp_path):
+    refs = checker.discover(FIXTURE_ROOT)
+    registry = checker.FakeRegistry(
+        {ref.key: checker.RegistryResult("exists", 200, None, 1) for ref in refs}
+    )
+    monkeypatch.setattr(checker, "HttpRegistry", lambda **kwargs: registry)
+    summary = tmp_path / "step-summary.md"
+    summary.write_text("earlier step\n")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    rc = checker.main(["--root", str(FIXTURE_ROOT), "--json", str(tmp_path / "r.json")])
+
+    assert rc == 0
+    text = summary.read_text()
+    assert text.startswith("earlier step\n")  # appended, not overwritten
+    assert f"Checked **{len(refs)}** package references" in text
+    assert "All referenced packages exist" in text
+    assert "| Status |" not in text
 
 
 def test_registry_error_fails_closed(checker, monkeypatch, tmp_path):

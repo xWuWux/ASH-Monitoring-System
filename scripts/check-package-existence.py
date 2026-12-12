@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import json
+import os
 import random
 import re
 import shlex
@@ -732,6 +733,46 @@ def _summary(results: Iterable[CheckResult]) -> dict[str, int]:
     return counts
 
 
+def _location(ref: PackageRef) -> str:
+    return f"{ref.source}:{ref.line}" if ref.line else ref.source
+
+
+def _markdown_cell(value: object) -> str:
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def _step_summary(results: list[CheckResult], counts: dict[str, int]) -> str:
+    """Render a GitHub Actions job-summary table (Markdown)."""
+    lines = [
+        "## Package existence",
+        "",
+        f"Checked **{len(results)}** package references: "
+        f"{counts['exists']} exist, {counts['missing']} missing, "
+        f"{counts['error']} unresolved errors.",
+        "",
+    ]
+    problems = [item for item in results if item.result.status != "exists"]
+    if not problems:
+        lines.append("All referenced packages exist in their official registries.")
+        return "\n".join(lines) + "\n"
+    lines += [
+        "| Status | Ecosystem | Package | Source | HTTP | Attempts | Error |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for item in problems:
+        cells = [
+            item.result.status,
+            item.ref.ecosystem,
+            f"`{item.ref.name}`",
+            f"`{_location(item.ref)}`",
+            item.result.http_status if item.result.http_status is not None else "",
+            item.result.attempts,
+            item.result.error or "",
+        ]
+        lines.append("| " + " | ".join(_markdown_cell(c) for c in cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check that every referenced package exists in its registry."
@@ -791,8 +832,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         if item.result.status != "exists":
             print(
                 f"{item.result.status}: {item.ref.ecosystem}:{item.ref.name} "
-                f"({item.ref.source})"
+                f"({_location(item.ref)})"
             )
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as handle:
+            handle.write(_step_summary(results, counts))
     if counts["missing"] or counts["error"]:
         return 0 if args.report_only else 1
     return 0
