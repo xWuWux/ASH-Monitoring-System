@@ -866,7 +866,15 @@ log_command() {
     _log_command_body
     local rc=$?
 
-    trap 'log_command' DEBUG
+    # Re-arm only if the agent installed the trap itself (main sets
+    # _ASH_DEBUG_TRAP_ARMED next to its `trap 'log_command' DEBUG`). A
+    # direct call -- --functions-only callers, shell integrations, the BATS
+    # suite -- must not leave a DEBUG trap behind: with the file's global
+    # `set -T`, that trap would then run this whole pipeline before every
+    # later command in the caller, including the caller's own internals.
+    if [[ "${_ASH_DEBUG_TRAP_ARMED:-0}" == 1 ]]; then
+        trap 'log_command' DEBUG
+    fi
     return $rc
 }
 
@@ -1201,7 +1209,9 @@ main() {
     # Start the systemd liveness heartbeat (no-op outside systemd).
     start_watchdog
 
-    # Set up command trapping
+    # Set up command trapping. log_command re-arms the trap after each run
+    # only while this flag is set.
+    _ASH_DEBUG_TRAP_ARMED=1
     trap 'log_command' DEBUG
 
     # Integrate with PROMPT_COMMAND
