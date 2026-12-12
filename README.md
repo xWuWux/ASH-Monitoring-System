@@ -1,6 +1,9 @@
 # ASH (Again SHell) Monitoring System
 ## Complete Documentation & Deployment Guide
 
+> Documentation index: [`docs/README.md`](docs/README.md) — current docs,
+> operational runbooks, historical reviews, and tracked missing documentation.
+
 ---
 
 ## Table of Contents
