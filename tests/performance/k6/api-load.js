@@ -60,9 +60,11 @@ for (const endpoint of ENDPOINTS) {
     // names when K6_ENFORCE=true.
     endpointMetrics[endpoint.name] = {
         duration: new Trend(`endpoint_duration_${endpoint.name}`, true),
-        failed: new Rate(`endpoint_failed_${endpoint.name}`),
+        // A Rate of *successes*: --summary-export labels truthy samples
+        // "passes", so a failure-rate metric printed failures as passes.
+        ok: new Rate(`endpoint_ok_${endpoint.name}`),
     };
-    correctnessThresholds[`endpoint_failed_${endpoint.name}`] = ["rate<0.01"];
+    correctnessThresholds[`endpoint_ok_${endpoint.name}`] = ["rate>0.99"];
     latencyThresholds[`endpoint_duration_${endpoint.name}`] = [
         "avg<200",
         "p(95)<500",
@@ -140,7 +142,7 @@ export default function (data) {
 
         const metrics = endpointMetrics[endpoint.name];
         metrics.duration.add(response.timings.duration);
-        metrics.failed.add(passed ? 0 : 1);
+        metrics.ok.add(passed ? 1 : 0);
     }
 
     // A short think time keeps the test closer to an interactive client and

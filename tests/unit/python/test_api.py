@@ -7,9 +7,28 @@ import jwt
 import pytest
 
 
-class _HealthyConnection:
-    def close(self):
+class _PingCursor:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info):
+        return False
+
+    def execute(self, *_args):
         pass
+
+
+class _HealthyConnection:
+    closed = 0
+
+    def cursor(self, *_args, **_kwargs):
+        return _PingCursor()
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed = 1
 
 
 def test_health_is_healthy_when_the_database_connects(
@@ -237,14 +256,19 @@ class _SearchCursor:
 
 
 class _SearchConnection:
+    closed = 0
+
     def __init__(self, queries):
         self.queries = queries
 
     def cursor(self, *_args, **_kwargs):
         return _SearchCursor(self.queries)
 
-    def close(self):
+    def rollback(self):
         pass
+
+    def close(self):
+        self.closed = 1
 
 
 def test_event_search_count_query_does_not_keep_order_by(
