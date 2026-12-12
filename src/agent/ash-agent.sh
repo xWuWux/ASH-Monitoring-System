@@ -485,7 +485,9 @@ safe_log_write() {
     chmod 600 "$temp_file" 2>/dev/null || true
 
     (
-        flock -x 200
+        # A failed flock must not fall through to an unlocked append: sourced
+        # mode runs with `set +e`, so the bare command would continue.
+        flock -x 200 || exit 1
         # `|| exit 1` is required: without it a failed cat is masked by the
         # successful rm below, the subshell reports success, and the fallback
         # append is skipped -- silently losing the event.
