@@ -1,0 +1,11 @@
+[project]
+name = "fixture"
+dependencies = ["flask>=3", "requests>=2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.poetry.dependencies]
+python = "^3.12"
+toml = "^0.10"
+local = { path = "../local" }
