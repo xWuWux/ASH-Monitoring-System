@@ -1,0 +1,7 @@
+# Valid and invalid forms the parser must distinguish.
+requests>=2.0
+-e .
+git+https://example.invalid/repo.git#egg=ignored
+direct-url @ https://example.invalid/pkg.whl
+pytest; python_version >= "3.0"
+pytest; python_version < "3.0"

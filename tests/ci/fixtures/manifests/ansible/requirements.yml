@@ -1,0 +1,6 @@
+collections:
+  - community.general
+  - name: ansible.posix
+roles:
+  - name: geerlingguy.docker
+  - src: https://example.invalid/role.git
